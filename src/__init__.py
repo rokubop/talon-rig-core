@@ -65,5 +65,5 @@ from .queue import BuilderQueue, QueueManager
 from .layer_group import BaseLayerGroup
 
 # Base classes (ABCs)
-from .state import BaseRigState
+from .state import BaseRigState, locked
 from .builder import BaseActiveBuilder

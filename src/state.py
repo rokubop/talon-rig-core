@@ -7,7 +7,10 @@ Device rigs implement 8 abstract methods for device-specific behavior.
 """
 
 import time
+import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from functools import wraps
 from typing import Optional, Any, Union, TYPE_CHECKING
 
 from .vec2 import Vec2, is_vec2, EPSILON
@@ -27,6 +30,15 @@ if TYPE_CHECKING:
     from .layer_group import BaseLayerGroup
 
 
+def locked(method):
+    """Run a rig state method holding the state's lock."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._locked():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class BaseRigState(ABC):
     """Abstract base class for device rig state managers.
 
@@ -40,6 +52,7 @@ class BaseRigState(ABC):
     - Builder mgmt: add_builder, _advance_all_builders, _remove_completed_builders,
       _execute_phase_callbacks, _check_debounce_pending
     - Layer utilities: _targets_match, _clear_layer_tracking, trigger_revert
+    - Lock: _locked, _call_out, and the @locked decorator for entry points
 
     Abstract methods (9 - device rigs implement):
     - bake_all() - flatten all layers into base state
@@ -78,6 +91,54 @@ class BaseRigState(ABC):
 
         # Stop callbacks (fired when frame loop stops)
         self._stop_callbacks: list = []
+
+        # Any thread can call the rig, so the frame tick and every entry point
+        # hold this. Take it with _locked(), not directly, so callbacks queued
+        # with _call_out run once it's let go.
+        self._lock = threading.RLock()
+        self._lock_depth = 0
+        self._call_outs: list = []
+
+        # Which scheduled tick is current, so one left over from a stopped loop does nothing
+        self._frame_token: Optional[object] = None
+
+    # ========================================================================
+    # LOCK
+    # ========================================================================
+
+    @contextmanager
+    def _locked(self):
+        """Hold the state lock. Callbacks queued with _call_out run after the
+        outermost holder lets go, on its thread."""
+        self._lock.acquire()
+        self._lock_depth += 1
+        try:
+            yield
+        finally:
+            self._lock_depth -= 1
+            call_outs = None
+            if self._lock_depth == 0 and self._call_outs:
+                call_outs = self._call_outs
+                self._call_outs = []
+            self._lock.release()
+            if call_outs:
+                for callback, label in call_outs:
+                    try:
+                        callback()
+                    except Exception as e:
+                        if label:
+                            print(f"Error in {label}: {e}")
+
+    def _call_out(self, callback, label: Optional[str] = "callback"):
+        """Run user code once the lock is let go, never under it.
+        label names it in the error print, None stays quiet."""
+        with self._locked():
+            self._call_outs.append((callback, label))
+
+    def _queue_phase_callbacks(self, builder: 'BaseActiveBuilder', phase: str):
+        """Queue a builder's then() callbacks for a phase it finished"""
+        for callback in builder.lifecycle.get_phase_callbacks(phase):
+            self._call_out(callback, "lifecycle callback")
 
     # ========================================================================
     # KEY HELPERS (100% shared)
@@ -149,10 +210,12 @@ class BaseRigState(ABC):
             return target1 == target2
 
     @property
+    @locked
     def layers(self) -> list[str]:
         """Get list of active layer names"""
         return list(self._layer_groups.keys())
 
+    @locked
     def add_stop_callback(self, callback):
         """Add a callback to be executed when the frame loop stops"""
         self._stop_callbacks.append(callback)
@@ -200,13 +263,14 @@ class BaseRigState(ABC):
         cron_job = None
         if self._frame_loop_job is None:
             def execute_debounced():
-                if debounce_key in self._debounce_pending:
-                    _, config, is_base, _ = self._debounce_pending[debounce_key]
-                    del self._debounce_pending[debounce_key]
-                    config.behavior = None
-                    config.behavior_args = ()
-                    actual_builder = self._create_active_builder(config, is_base)
-                    self.add_builder(actual_builder)
+                with self._locked():
+                    if debounce_key in self._debounce_pending:
+                        _, config, is_base, _ = self._debounce_pending[debounce_key]
+                        del self._debounce_pending[debounce_key]
+                        config.behavior = None
+                        config.behavior_args = ()
+                        actual_builder = self._create_active_builder(config, is_base)
+                        self.add_builder(actual_builder)
 
             cron_job = self._schedule_cron_after(f"{delay_ms}ms", execute_debounced)
 
@@ -330,6 +394,7 @@ class BaseRigState(ABC):
     # TRIGGER REVERT (100% shared)
     # ========================================================================
 
+    @locked
     def trigger_revert(self, layer_name: str, revert_ms: Optional[float] = None, easing: str = "linear"):
         """Trigger revert on a layer"""
         if layer_name not in self._layer_groups:
@@ -382,6 +447,7 @@ class BaseRigState(ABC):
     # ADD BUILDER PIPELINE (100% shared)
     # ========================================================================
 
+    @locked
     def add_builder(self, builder: 'BaseActiveBuilder'):
         """Add a builder to its layer group - the main pipeline"""
         layer = builder.config.layer_name
@@ -456,8 +522,26 @@ class BaseRigState(ABC):
             self._last_frame_time = time.perf_counter()
             self._frame_loop_job = self._schedule_cron_interval(
                 self._get_frame_interval_str(),
-                self._tick_frame
+                self._make_frame_tick()
             )
+
+    def _make_frame_tick(self):
+        """What a frame loop schedules: _tick_frame under the lock, then its
+        callbacks, then the stop check. A callback that starts something new
+        keeps the loop going, as when callbacks ran inside the tick."""
+        token = object()
+        self._frame_token = token
+
+        def tick():
+            with self._locked():
+                if self._frame_loop_job is None or self._frame_token is not token:
+                    return
+                self._tick_frame()
+            with self._locked():
+                if self._frame_loop_job is not None and self._frame_token is token:
+                    self._stop_frame_loop_if_done()
+
+        return tick
 
     def _stop_frame_loop(self):
         """Stop the frame loop"""
@@ -466,14 +550,11 @@ class BaseRigState(ABC):
             self._frame_loop_job = None
             self._last_frame_time = None
 
-            # Execute stop callbacks
+            # Stop callbacks run once the lock is let go
             callbacks = self._stop_callbacks.copy()
             self._stop_callbacks.clear()
             for cb in callbacks:
-                try:
-                    cb()
-                except Exception as e:
-                    print(f"Error in stop callback: {e}")
+                self._call_out(cb, "stop callback")
 
     def _stop_frame_loop_if_done(self):
         """Stop frame loop if no active builders remain"""
@@ -505,9 +586,9 @@ class BaseRigState(ABC):
         for layer_name, group in list(self._layer_groups.items()):
             phase_transitions, builders_to_remove = group.advance(current_time)
 
-            # Execute phase callbacks
+            # Phase callbacks run once the lock is let go
             for builder, completed_phase in phase_transitions:
-                builder.lifecycle.execute_callbacks(completed_phase)
+                self._queue_phase_callbacks(builder, completed_phase)
 
             # Handle completed builders
             for builder, bake_result in builders_to_remove:
@@ -561,6 +642,7 @@ class BaseRigState(ABC):
     # BAKE / REMOVE / REVERSE (concrete, overridable)
     # ========================================================================
 
+    @locked
     def emit_layer(self, layer_name: str, ms: float = 1000, easing: str = "linear") -> Optional[str]:
         """Detach a layer: copy it anonymously, remove original, fade copy to zero.
 
@@ -595,6 +677,7 @@ class BaseRigState(ABC):
 
         return emit_name
 
+    @locked
     def remove_layer(self, layer: str, bake: bool = False):
         """Remove a layer group, optionally baking base layers first.
 
@@ -622,6 +705,7 @@ class BaseRigState(ABC):
         if layer in self._layer_orders:
             del self._layer_orders[layer]
 
+    @locked
     def reverse_all_directions(self):
         """Reverse direction/vector values for all non-emit layer groups.
 
@@ -647,6 +731,8 @@ class BaseRigState(ABC):
     # ========================================================================
     # ABSTRACT METHODS (9 - device rigs implement)
     # ========================================================================
+
+    # Public implementations take the lock themselves: decorate with @locked.
 
     @abstractmethod
     def bake_all(self):
@@ -688,7 +774,10 @@ class BaseRigState(ABC):
 
     @abstractmethod
     def _tick_frame(self):
-        """Frame loop body - advance builders, compute output, emit to hardware."""
+        """Frame loop body - advance builders, compute output, emit to hardware.
+
+        Runs under the lock. The loop checks whether to stop after it, so it
+        doesn't call _stop_frame_loop_if_done itself."""
         ...
 
     @abstractmethod
