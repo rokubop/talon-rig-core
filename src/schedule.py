@@ -1,8 +1,6 @@
 """Where a rig's timers run: its frame loop, debounces, waits. Talon's cron,
-unless a scheduler is set with `scheduler_set`.
+unless a package overrides `user.rig_core_scheduler`.
 
-A scheduler has `after(ms, fn)` and `interval(ms, fn)`, each giving a job,
-and `cancel(job)`. `fn` may run on any thread: the rig takes its own lock.
 A job is cancelled by the scheduler that made it, so a swap leaves earlier
 jobs where they are.
 """
@@ -27,7 +25,6 @@ class _Cron:
 
 
 CRON = _Cron()
-_scheduler = None
 
 
 class Job:
@@ -38,14 +35,9 @@ class Job:
         self.job = job
 
 
-def scheduler_set(scheduler=None):
-    """Rig timers from now on run on `scheduler`, None for cron"""
-    global _scheduler
-    _scheduler = scheduler
-
-
 def scheduler():
-    return _scheduler or CRON
+    from talon import actions
+    return actions.user.rig_core_scheduler() or CRON
 
 
 def ms(duration) -> float:

@@ -17,3 +17,9 @@ class Actions:
         """Get rig-core module with all base classes and utilities"""
         from . import src
         return src
+
+    def rig_core_scheduler() -> object:
+        """Where rig timers run, None for Talon's cron. A package with a clock
+        of its own overrides it: after(ms, fn) and interval(ms, fn) give a
+        job, cancel(job). fn may run on any thread."""
+        return None
