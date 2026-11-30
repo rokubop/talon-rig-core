@@ -14,6 +14,7 @@ from functools import wraps
 from typing import Optional, Any, Union, TYPE_CHECKING
 
 from .vec2 import Vec2, is_vec2, EPSILON
+from . import schedule
 from .lifecycle import Lifecycle
 from .property_kind import PropertyKind, zero_value_for_kind, identity_value_for_kind
 from .contracts import (
@@ -195,7 +196,7 @@ class BaseRigState(ABC):
                 if debounce_key in self._debounce_pending:
                     _, _, _, cron_job = self._debounce_pending[debounce_key]
                     if cron_job is not None:
-                        self._cancel_cron(cron_job)
+                        self._cancel_timer(cron_job)
                     del self._debounce_pending[debounce_key]
 
     def _targets_match(self, target1: Any, target2: Any) -> bool:
@@ -256,7 +257,7 @@ class BaseRigState(ABC):
         if debounce_key in self._debounce_pending:
             _, _, _, old_cron_job = self._debounce_pending[debounce_key]
             if old_cron_job is not None:
-                self._cancel_cron(old_cron_job)
+                self._cancel_timer(old_cron_job)
 
         target_time = time.perf_counter() + (delay_ms / 1000.0)
 
@@ -272,7 +273,7 @@ class BaseRigState(ABC):
                         actual_builder = self._create_active_builder(config, is_base)
                         self.add_builder(actual_builder)
 
-            cron_job = self._schedule_cron_after(f"{delay_ms}ms", execute_debounced)
+            cron_job = self._schedule_after(f"{delay_ms}ms", execute_debounced)
 
         self._debounce_pending[debounce_key] = (target_time, builder.config, builder.config.is_base_layer(), cron_job)
 
@@ -520,7 +521,7 @@ class BaseRigState(ABC):
         """Start frame loop if not already running"""
         if self._frame_loop_job is None:
             self._last_frame_time = time.perf_counter()
-            self._frame_loop_job = self._schedule_cron_interval(
+            self._frame_loop_job = self._schedule_interval(
                 self._get_frame_interval_str(),
                 self._make_frame_tick()
             )
@@ -546,7 +547,7 @@ class BaseRigState(ABC):
     def _stop_frame_loop(self):
         """Stop the frame loop"""
         if self._frame_loop_job is not None:
-            self._cancel_cron(self._frame_loop_job)
+            self._cancel_timer(self._frame_loop_job)
             self._frame_loop_job = None
             self._last_frame_time = None
 
@@ -608,26 +609,20 @@ class BaseRigState(ABC):
                 del self._layer_orders[layer_name]
 
     # ========================================================================
-    # CRON ABSTRACTION (overridable for testing)
+    # TIMERS: cron, or the scheduler set (schedule.py). Overridable for testing
     # ========================================================================
 
-    def _cancel_cron(self, job):
-        """Cancel a cron job. Override for testing."""
-        from talon import cron
-        cron.cancel(job)
+    def _cancel_timer(self, job):
+        schedule.cancel(job)
 
-    def _schedule_cron_after(self, delay: str, callback):
-        """Schedule a one-shot cron job. Override for testing."""
-        from talon import cron
-        return cron.after(delay, callback)
+    def _schedule_after(self, delay, callback):
+        return schedule.after(delay, callback)
 
-    def _schedule_cron_interval(self, interval: str, callback):
-        """Schedule a repeating cron job. Override for testing."""
-        from talon import cron
-        return cron.interval(interval, callback)
+    def _schedule_interval(self, interval, callback):
+        return schedule.interval(interval, callback)
 
     def _get_frame_interval_str(self) -> str:
-        """Get frame interval string for cron. Override to customize."""
+        """The frame interval, a Talon duration. Override to customize."""
         return "16ms"
 
     # ========================================================================

@@ -66,4 +66,6 @@ from .layer_group import BaseLayerGroup
 
 # Base classes (ABCs)
 from .state import BaseRigState, locked
+from . import schedule
+from .schedule import scheduler_set
 from .builder import BaseActiveBuilder
