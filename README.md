@@ -1,5 +1,5 @@
-![Version](https://img.shields.io/badge/version-0.6.5-blue)
-![Status](https://img.shields.io/badge/status-experimental-orange)
+![Version](https://img.shields.io/badge/version-0.7.0-blue)
+![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 # Rig Core
@@ -10,6 +10,8 @@
 </tr></table>
 
 This repo does nothing by itself - it's meant to be used as a dependency by other rigs.
+
+Rigs built on it can be called from any thread. `BaseRigState` holds one lock over the frame tick and every entry point, and runs callbacks after letting go.
 
 ## Installation
 
