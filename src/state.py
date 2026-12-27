@@ -621,6 +621,10 @@ class BaseRigState(ABC):
     def _schedule_interval(self, interval, callback):
         return schedule.interval(interval, callback)
 
+    # Old names: rigs released before 0.7.0 call them
+    _cancel_cron = _cancel_timer
+    _schedule_cron_interval = _schedule_interval
+
     def _get_frame_interval_str(self) -> str:
         """The frame interval, a Talon duration. Override to customize."""
         return "16ms"

@@ -13,6 +13,8 @@ This repo does nothing by itself - it's meant to be used as a dependency by othe
 
 Rigs built on it can be called from any thread. `BaseRigState` holds one lock over the frame tick and every entry point, and runs callbacks after letting go.
 
+Timers run on Talon's cron. To run them on a clock of your own, override `user.rig_core_scheduler`.
+
 ## Installation
 
 Clone this repo into your [Talon](https://talonvoice.com/) user directory:
